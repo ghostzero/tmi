@@ -3,14 +3,15 @@
 namespace GhostZero\Tmi\Events;
 
 use GhostZero\Tmi\Client;
+use GhostZero\Tmi\EventSubClient;
 use ReflectionClass;
 
 class Event
 {
     /**
-     * @var Client|null Client object. Can be null if serialized.
+     * @var Client|EventSubClient|null Client object. Can be null if serialized.
      */
-    public ?Client $client = null;
+    public Client|EventSubClient|null $client = null;
 
     public function signature(): ?string
     {

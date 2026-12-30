@@ -8,6 +8,7 @@ use React\Http\Message\Response;
 use React\Socket\Server as SocketServer;
 use React\EventLoop\Factory;
 use React\EventLoop\LoopInterface;
+use React\Promise\PromiseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 
 class OAuthHelper
@@ -20,54 +21,87 @@ class OAuthHelper
     private string $clientSecret;
     private int $port;
     private string $tokenFile;
+    private int $loginTimeout;
+    private ?PromiseInterface $pendingRefresh = null;
 
+    /**
+     * @param string $tokenFile Keep this outside of public web directories, since it grants access to the account.
+     * @param int $loginTimeout Seconds to wait for the user to authorize the app in the browser.
+     */
     public function __construct(
         string $clientId,
         string $clientSecret,
         int $port = 3000,
-        string $tokenFile = '.twitch_token.json'
+        string $tokenFile = '.twitch_token.json',
+        int $loginTimeout = 300
     ) {
         $this->clientId = $clientId;
         $this->clientSecret = $clientSecret;
         $this->port = $port;
         $this->tokenFile = $tokenFile;
+        $this->loginTimeout = $loginTimeout;
     }
 
     /**
      * Returns a valid access token, running the OAuth flow when needed.
      *
      * @param string[] $scopes Required OAuth scopes.
+     * @throws \RuntimeException If Twitch cannot be reached to refresh the token, or the OAuth flow fails.
      */
     public function getAccessToken(array $scopes = ['user:read:chat']): string
     {
         $token = $this->loadToken();
 
-        if ($token !== null && $this->scopesChanged($token, $scopes)) {
+        if ($token !== null && ($this->isForeignToken($token) || $this->isMissingScopes($token, $scopes))) {
             $token = null;
         }
 
-        if ($token !== null && !$this->isTokenExpired($token)) {
-            return $token['access_token'];
+        if ($token !== null) {
+            $token = $this->reuseToken($token);
         }
 
-        if ($token !== null && isset($token['refresh_token'])) {
-            try {
-                $refreshed = $this->exchangeToken([
-                    'grant_type' => 'refresh_token',
-                    'refresh_token' => $token['refresh_token'],
-                    'client_id' => $this->clientId,
-                    'client_secret' => $this->clientSecret,
-                ]);
-                $this->saveToken($refreshed);
-                return $refreshed['access_token'];
-            } catch (\Exception $e) {
-                // Fall through to full flow
-            }
+        if ($token === null) {
+            $token = array_merge($this->runOAuthFlow($scopes), ['client_id' => $this->clientId]);
+            $this->saveToken($token);
         }
 
-        $token = $this->runOAuthFlow($scopes);
-        $this->saveToken($token);
         return $token['access_token'];
+    }
+
+    /**
+     * Returns a token provider for the 'access_token' option of EventSubOptions. It refreshes the stored
+     * token when needed, so long-running bots keep working. Call getAccessToken() first to authorize.
+     */
+    public function tokenProvider(): callable
+    {
+        return function (bool $forceRefresh, LoopInterface $loop) {
+            $token = $this->loadToken();
+
+            if ($token === null) {
+                throw new \RuntimeException('No stored token found. Call getAccessToken() first.', 401);
+            }
+
+            if (!$forceRefresh && !$this->isTokenExpired($token)) {
+                return $token['access_token'];
+            }
+
+            // Requests that fail at the same time share one refresh.
+            if ($this->pendingRefresh === null) {
+                $done = false;
+                $clear = function () use (&$done) {
+                    $done = true;
+                    $this->pendingRefresh = null;
+                };
+                $refresh = $this->refreshToken($token, $loop);
+                $refresh->then($clear, $clear);
+                if ($done) {
+                    return $refresh->then(fn (array $token) => $token['access_token']);
+                }
+                $this->pendingRefresh = $refresh;
+            }
+
+            return $this->pendingRefresh->then(fn (array $token) => $token['access_token']);
+        };
     }
 
     /**
@@ -86,7 +120,7 @@ class OAuthHelper
         return $this->loadToken()['login'] ?? null;
     }
 
-    private function runOAuthFlow(array $scopes): array
+    protected function runOAuthFlow(array $scopes): array
     {
         $loop = Factory::create();
         $state = bin2hex(random_bytes(16));
@@ -193,6 +227,12 @@ class OAuthHelper
 
         $this->openBrowser($authUrl);
 
+        $loop->addTimer($this->loginTimeout, function () use ($socket, $loop, &$flowError) {
+            $flowError = "No authorization received within {$this->loginTimeout} seconds.";
+            $socket->close();
+            $loop->stop();
+        });
+
         $loop->run();
 
         if ($flowError !== null) {
@@ -209,47 +249,164 @@ class OAuthHelper
         return $tokenData;
     }
 
-    private function exchangeToken(array $params): array
+    /**
+     * Returns the stored token if it still works, refreshing it if needed, or null if the user must log in again.
+     */
+    private function reuseToken(array $token): ?array
+    {
+        if (!$this->isTokenExpired($token)) {
+            try {
+                $info = $this->await(fn (LoopInterface $loop) => $this->validateToken($token['access_token'], $loop));
+            } catch (\Exception $e) {
+                if ($e->getCode() !== 401) {
+                    return $token; // Twitch is unreachable, but the token has not expired yet
+                }
+                $info = null;
+            }
+
+            if ($info !== null) {
+                if (($info['client_id'] ?? $this->clientId) !== $this->clientId) {
+                    return null;
+                }
+
+                $token = $this->withUserInfo($token, $info);
+                $this->saveToken($token);
+                return $token;
+            }
+        }
+
+        if (!isset($token['refresh_token'])) {
+            return null;
+        }
+
+        try {
+            return $this->await(fn (LoopInterface $loop) => $this->refreshToken($token, $loop));
+        } catch (\Exception $e) {
+            if (in_array($e->getCode(), [400, 401], true)) {
+                return null;
+            }
+            throw new \RuntimeException('Token refresh failed: ' . $e->getMessage(), $e->getCode(), $e);
+        }
+    }
+
+    /**
+     * Refreshes and stores the token.
+     *
+     * @return PromiseInterface Resolves with the new token data.
+     */
+    private function refreshToken(array $token, LoopInterface $loop): PromiseInterface
+    {
+        if (!isset($token['refresh_token'])) {
+            return \React\Promise\reject(new \RuntimeException('The stored token has no refresh token.', 401));
+        }
+
+        return $this->request('POST', self::TOKEN_URL, [
+            'Content-Type' => 'application/x-www-form-urlencoded',
+        ], http_build_query([
+            'grant_type' => 'refresh_token',
+            'refresh_token' => $token['refresh_token'],
+            'client_id' => $this->clientId,
+            'client_secret' => $this->clientSecret,
+        ]), $loop)->then(function ($response) use ($token, $loop) {
+            $data = json_decode((string) $response->getBody(), true);
+            if (!isset($data['access_token'])) {
+                throw new \RuntimeException('Twitch returned no access token.');
+            }
+
+            // The response has no user info, so keep what is already stored.
+            $token = array_merge($token, $data, [
+                'expires_at' => time() + ($data['expires_in'] ?? 3600),
+                'client_id' => $this->clientId,
+            ]);
+            $this->saveToken($token);
+
+            if (isset($token['user_id'])) {
+                return $token;
+            }
+
+            return $this->validateToken($token['access_token'], $loop)->then(
+                function (array $info) use ($token) {
+                    $token = $this->withUserInfo($token, $info);
+                    $this->saveToken($token);
+                    return $token;
+                },
+                fn () => $token
+            );
+        });
+    }
+
+    /**
+     * @return PromiseInterface Resolves with the token info, rejects with code 401 if the token is invalid.
+     */
+    private function validateToken(string $accessToken, LoopInterface $loop): PromiseInterface
+    {
+        return $this->request('GET', self::VALIDATE_URL, [
+            'Authorization' => 'OAuth ' . $accessToken,
+        ], '', $loop)->then(fn ($response) => json_decode((string) $response->getBody(), true) ?? []);
+    }
+
+    private function withUserInfo(array $token, array $info): array
+    {
+        return array_merge($token, [
+            'client_id' => $this->clientId,
+            'user_id' => $info['user_id'] ?? $token['user_id'] ?? null,
+            'login' => $info['login'] ?? $token['login'] ?? null,
+        ]);
+    }
+
+    /**
+     * @return PromiseInterface Resolves with a ResponseInterface, rejects on 4xx and 5xx responses.
+     */
+    protected function request(string $method, string $url, array $headers, string $body, LoopInterface $loop): PromiseInterface
+    {
+        return (new Browser($loop))->request($method, $url, $headers, $body);
+    }
+
+    /**
+     * Runs an asynchronous operation on its own event loop and returns its result.
+     *
+     * @param callable $operation Receives the loop and returns a promise.
+     */
+    private function await(callable $operation): array
     {
         $loop = Factory::create();
-        $browser = new Browser($loop);
-
         $result = null;
         $error = null;
+        $settled = false;
 
-        $browser->post(self::TOKEN_URL, [
-            'Content-Type' => 'application/x-www-form-urlencoded',
-        ], http_build_query($params))->then(
-            function ($response) use (&$result, $loop) {
-                $data = json_decode((string) $response->getBody(), true);
-                if (isset($data['access_token'])) {
-                    $data['expires_at'] = time() + ($data['expires_in'] ?? 3600);
-                    $result = $data;
-                }
+        $operation($loop)->then(
+            function (array $value) use (&$result, &$settled, $loop) {
+                $result = $value;
+                $settled = true;
                 $loop->stop();
             },
-            function (\Exception $e) use (&$error, $loop) {
-                $error = $e->getMessage();
+            function (\Throwable $e) use (&$error, &$settled, $loop) {
+                $error = $e;
+                $settled = true;
                 $loop->stop();
             }
         );
 
-        $loop->run();
-
-        if ($error !== null || $result === null) {
-            throw new \RuntimeException("Token exchange failed: " . ($error ?? 'empty response'));
+        if (!$settled) {
+            $loop->run();
         }
 
-        return $result;
+        if ($error !== null) {
+            throw $error;
+        }
+
+        return $result ?? throw new \RuntimeException('The request did not complete.');
     }
 
-    private function openBrowser(string $url): void
+    protected function openBrowser(string $url): void
     {
-        $escaped = escapeshellarg($url);
+        // All output must be redirected, otherwise exec() waits until the browser is closed.
         match (PHP_OS_FAMILY) {
-            'Windows' => exec("start {$escaped}"),
-            'Darwin'  => exec("open {$escaped}"),
-            default   => exec("xdg-open {$escaped} 2>/dev/null &"),
+            // The first quoted argument is the window title. escapeshellarg() would replace the "%"
+            // characters, and the URL is already encoded by http_build_query().
+            'Windows' => exec("start \"\" \"{$url}\" >NUL 2>&1"),
+            'Darwin'  => exec('open ' . escapeshellarg($url) . ' >/dev/null 2>&1 &'),
+            default   => exec('xdg-open ' . escapeshellarg($url) . ' >/dev/null 2>&1 &'),
         };
     }
 
@@ -263,9 +420,24 @@ class OAuthHelper
         return is_array($data) ? $data : null;
     }
 
+    /**
+     * Stores the token so that only the current user can read it.
+     */
     private function saveToken(array $tokenData): void
     {
-        file_put_contents($this->tokenFile, json_encode($tokenData, JSON_PRETTY_PRINT));
+        $umask = umask(0077);
+        try {
+            if (file_exists($this->tokenFile)) {
+                @chmod($this->tokenFile, 0600);
+            }
+            $written = file_put_contents($this->tokenFile, json_encode($tokenData, JSON_PRETTY_PRINT), LOCK_EX);
+        } finally {
+            umask($umask);
+        }
+
+        if ($written === false) {
+            throw new \RuntimeException("Could not write token file: {$this->tokenFile}");
+        }
     }
 
     private function isTokenExpired(array $tokenData): bool
@@ -276,14 +448,17 @@ class OAuthHelper
         return time() >= ($tokenData['expires_at'] - 60);
     }
 
-    private function scopesChanged(array $token, array $requestedScopes): bool
+    private function isForeignToken(array $token): bool
+    {
+        return isset($token['client_id']) && $token['client_id'] !== $this->clientId;
+    }
+
+    private function isMissingScopes(array $token, array $requestedScopes): bool
     {
         $stored = $token['scope'] ?? [];
         if (is_string($stored)) {
             $stored = explode(' ', $stored);
         }
-        sort($stored);
-        sort($requestedScopes);
-        return $stored !== $requestedScopes;
+        return array_diff($requestedScopes, $stored) !== [];
     }
 }

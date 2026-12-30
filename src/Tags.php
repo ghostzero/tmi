@@ -1,7 +1,5 @@
 <?php
 
-/** @noinspection ReturnTypeCanBeDeclaredInspection */
-
 namespace GhostZero\Tmi;
 
 use ArrayAccess;
@@ -46,7 +44,7 @@ class Tags implements ArrayAccess
         unset($this->tags[$offset]);
     }
 
-    public function offsetGet($offset)
+    public function offsetGet($offset): mixed
     {
         return $this->tags[$offset] ?? null;
     }

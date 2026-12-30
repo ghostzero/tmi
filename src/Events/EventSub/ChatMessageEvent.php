@@ -26,6 +26,11 @@ class ChatMessageEvent extends Event
     public ?string $sourceBroadcasterUserName;
     public bool $isSourceOnly;
 
+    /**
+     * Whether the message was sent by the bot's own account.
+     */
+    public bool $self = false;
+
     public function __construct(array $event)
     {
         $this->broadcasterUserId = $event['broadcaster_user_id'];
@@ -47,5 +52,10 @@ class ChatMessageEvent extends Event
         $this->sourceBroadcasterUserLogin = $event['source_broadcaster_user_login'] ?? null;
         $this->sourceBroadcasterUserName = $event['source_broadcaster_user_name'] ?? null;
         $this->isSourceOnly = $event['is_source_only'] ?? false;
+    }
+
+    public function signature(): ?string
+    {
+        return $this->messageId;
     }
 }

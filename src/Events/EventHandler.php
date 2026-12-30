@@ -20,6 +20,14 @@ class EventHandler
         $this->eventHandlers[$event][] = $function;
     }
 
+    /**
+     * Whether a handler is registered for exactly this event, not counting '*' handlers.
+     */
+    public function hasHandlers(string $event): bool
+    {
+        return !empty($this->eventHandlers[$event]);
+    }
+
     public function invoke(Event $event): void
     {
         $handlers = $this->eventHandlers['*'] ?? [];

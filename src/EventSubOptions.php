@@ -2,6 +2,9 @@
 
 namespace GhostZero\Tmi;
 
+use React\EventLoop\LoopInterface;
+use React\Promise\PromiseInterface;
+
 class EventSubOptions
 {
     private array $options;
@@ -11,9 +14,33 @@ class EventSubOptions
         $this->options = $options;
     }
 
-    public function getAccessToken(): string
+    /**
+     * Resolves the 'access_token' option, which is either a string or a token provider:
+     *
+     *   function (bool $forceRefresh, LoopInterface $loop): string|PromiseInterface
+     *
+     * The provider is called before every request, and with $forceRefresh = true after Twitch rejected
+     * the token it returned. See OAuthHelper::tokenProvider().
+     */
+    public function resolveAccessToken(LoopInterface $loop, bool $forceRefresh = false): PromiseInterface
     {
-        return ltrim($this->options['access_token'], 'oauth:');
+        $token = $this->options['access_token'];
+
+        try {
+            if ($this->canRefreshAccessToken()) {
+                $token = $token($forceRefresh, $loop);
+            }
+        } catch (\Throwable $e) {
+            return \React\Promise\reject($e);
+        }
+
+        return \React\Promise\resolve($token)
+            ->then(fn (string $token) => preg_replace('/^oauth:/', '', $token));
+    }
+
+    public function canRefreshAccessToken(): bool
+    {
+        return !is_string($this->options['access_token']);
     }
 
     public function getClientId(): string
@@ -43,17 +70,34 @@ class EventSubOptions
      */
     public function getBotUserId(): string
     {
+        return $this->findBotUserId() ?? throw new \RuntimeException('Bot user ID not configured. Add "user_id" to EventSubOptions or include it in a subscription condition.');
+    }
+
+    /**
+     * Same as getBotUserId(), but returns null if the ID is not configured.
+     */
+    public function findBotUserId(): ?string
+    {
         if (isset($this->options['user_id'])) {
             return $this->options['user_id'];
         }
 
-        foreach ($this->options['subscriptions'] ?? [] as $sub) {
+        foreach ($this->getSubscriptions() as $sub) {
             if (isset($sub['condition']['user_id'])) {
                 return $sub['condition']['user_id'];
             }
         }
 
-        throw new \RuntimeException('Bot user ID not configured. Add "user_id" to EventSubOptions or include it in a subscription condition.');
+        return null;
+    }
+
+    /**
+     * Whether commands sent by the bot's own account are handled. Useful if the bot runs on the
+     * broadcaster's account, but a command that replies with a command can then loop.
+     */
+    public function shouldAllowSelfCommands(): bool
+    {
+        return $this->options['options']['allow_self_commands'] ?? false;
     }
 
     public function isDebug(): bool

@@ -51,6 +51,11 @@ class ChatNotificationEvent extends Event
         $this->payload = $event;
     }
 
+    public function signature(): ?string
+    {
+        return $this->messageId;
+    }
+
     public function getNoticeData(): ?array
     {
         return $this->payload[$this->noticeType] ?? null;
