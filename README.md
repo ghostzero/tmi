@@ -7,7 +7,7 @@
 
 ## Introduction
 
-Inspired by [tmi.js](https://github.com/tmijs/tmi.js) and [php-irc-client](https://github.com/jerodev/php-irc-client) this package is a full featured, high performance Twitch IRC client written in PHP. It requires PHP 8.2 or later.
+Inspired by [tmi.js](https://github.com/tmijs/tmi.js) and [php-irc-client](https://github.com/jerodev/php-irc-client) this package is a full featured, high performance Twitch IRC and EventSub client written in PHP.
 
 Also have a look at [ghostzero/tmi-cluster](https://github.com/ghostzero/tmi-cluster). TMI Cluster is a Laravel package that makes the PHP TMI client scalable.
 
@@ -23,6 +23,14 @@ Also have a look at [ghostzero/tmi-cluster](https://github.com/ghostzero/tmi-clu
 ## Official Documentation
 
 You can view our official documentation [here](https://tmiphp.com/docs/).
+
+## Installation
+
+This package requires PHP 8.2 or later.
+
+```bash
+composer require ghostzero/tmi
+```
 
 ## Getting Started (w/o OAuth Token)
 
@@ -81,6 +89,8 @@ $client->connect();
 
 ## Getting Started (EventSub)
 
+Create an application in the [Twitch Developer Console](https://dev.twitch.tv/console/apps) and add `http://localhost:3000/callback` as an OAuth redirect URL. The first login needs a browser on the same machine.
+
 ```php
 use GhostZero\Tmi\CommandContext;
 use GhostZero\Tmi\EventSubClient;
@@ -124,3 +134,31 @@ $client->on(ErrorEvent::class, function (ErrorEvent $e) {
 
 $client->connect();
 ```
+
+### Events
+
+| Event class (`GhostZero\Tmi\Events\EventSub`) | Triggered by |
+| --- | --- |
+| `ChatMessageEvent` | `channel.chat.message` |
+| `ChatNotificationEvent` | `channel.chat.notification`, e.g. subs, raids and announcements |
+| `NotificationEvent` | Any other subscription type, with the raw data in `$payload` |
+| `ErrorEvent` | Failed connections, subscriptions and messages, and revoked subscriptions |
+
+Without an `ErrorEvent` handler, errors are written to the PHP error log.
+
+### Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `access_token` | required | Token string, or a token provider such as `$oauth->tokenProvider()` |
+| `client_id` | required | Client ID of your Twitch application |
+| `subscriptions` | `[]` | List of subscriptions with `type`, `condition` and optionally `version` (default `1`) |
+| `user_id` | first `user_id` in the subscription conditions | User ID of the bot, used to send messages and to detect its own |
+| `connection.reconnect` | `true` | Reconnect when the connection is lost |
+| `connection.reconnect_delay` | `3` | Seconds to wait before reconnecting |
+| `options.debug` | `false` | Print all messages and errors |
+| `options.allow_self_commands` | `false` | Handle commands sent by the bot's own account |
+
+Dots mean nested arrays, e.g. `'options' => ['debug' => true]`.
+
+`connect()` blocks until you call `$client->close()` or Twitch rejects all subscriptions, for example because of a missing scope.
