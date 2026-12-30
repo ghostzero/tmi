@@ -20,8 +20,11 @@
     }
   },
   "require": {
-    "php": "^7.4|^8.0",
+    "php": "^8.2",
     "react/socket": "^1.6",
+    "react/http": "^1.6",
+    "react/promise": "^2.8 || ^3.0",
+    "ratchet/pawl": "^0.4.1",
     "ext-mbstring": "*",
     "ext-json": "*"
   },
